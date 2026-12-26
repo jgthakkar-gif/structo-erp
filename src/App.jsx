@@ -11411,7 +11411,7 @@ const PurchaseModule = ({ user, company={}, pos, setPos, purchaseReqs, setPurcha
       if (rawLots.length>0) setStock(prev=>{
         const numberedLots = [];
         rawLots.forEach(lot=>numberedLots.push({...lot, lotNo:genLotNo([...prev, ...numberedLots], company)}));
-        const coveredOrders = po.coveredOrders||[];
+        const coveredOrders = poReserveOrderIds(po);
         const finalLots = numberedLots.map(lot => {
           if (!coveredOrders.length) return lot;
           const poLine = (po.lines||[]).find(pl=>pl.id===lot.poLineId)||{};
@@ -11519,7 +11519,7 @@ const PurchaseModule = ({ user, company={}, pos, setPos, purchaseReqs, setPurcha
                   <span style={{ fontSize:12, color:T.textMid }}>Wt Received: <strong style={{color:totalWtRec>0?T.green:T.textLow,fontFamily:T.fontMono}}>{fmt.wtT(totalWtRec)}</strong></span>
                 </div>
                 <div style={{ display:"flex", gap:4, marginTop:6 }}>
-                  {po.servedOrders.map(oid=><Badge key={oid} color="blue">{oid}</Badge>)}
+                  {poReserveOrderIds(po).map(oid=><Badge key={oid} color="blue">{orderLabel(orders,oid)}</Badge>)}
                 </div>
               </div>
               <div style={{ textAlign:"right" }}>
@@ -12731,30 +12731,16 @@ const PurchaseModule = ({ user, company={}, pos, setPos, purchaseReqs, setPurcha
                 <option value="partial">Partial — see remarks</option>
               </Sel>
             </Field>
-            <Field label="Orders Served">
-              <div style={{ display:"flex", gap:8 }}>
-                {orders.map(o=>(
-                  <label key={o.id} style={{ display:"flex", alignItems:"center", gap:6, cursor:"pointer" }}>
-                    <input type="checkbox" checked={(form.servedOrders||[]).includes(o.id)} onChange={e=>setForm(f=>({...f,servedOrders:e.target.checked?[...(f.servedOrders||[]),o.id]:(f.servedOrders||[]).filter(x=>x!==o.id)}))} />
-                    <span style={{ fontSize:12, color:T.text }}>{o.id}</span>
-                  </label>
-                ))}
-              </div>
-            </Field>
-            <Field label="Orders Covered">
+            <Field label="Reserve for orders">
               <div>
-                <div style={{ fontSize:11, color:T.textMid, marginBottom:6 }}>Material earmarked for these orders — enables GRN auto-reservation</div>
-                <div style={{ display:"flex", gap:8, flexWrap:"wrap" }}>
-                  {orders.filter(o=>o.status==="Active").slice(0,5).map(o=>(
+                <div style={{ fontSize:11, color:T.textMid, marginBottom:6 }}>Material on this PO is reserved for these orders at GRN. Tick none for general stock.</div>
+                <div style={{ display:"flex", gap:10, flexWrap:"wrap" }}>
+                  {orders.filter(isOpenOrder).map(o=>(
                     <label key={o.id} style={{ display:"flex", alignItems:"center", gap:6, cursor:"pointer" }}>
-                      <input type="checkbox" checked={(form.coveredOrders||[]).includes(o.id)} onChange={e=>setForm(f=>({...f,coveredOrders:e.target.checked?[...(f.coveredOrders||[]),o.id]:(f.coveredOrders||[]).filter(x=>x!==o.id)}))} />
-                      <span style={{ fontSize:12, color:T.text }}>{o.id}</span>
+                      <input type="checkbox" checked={(form.coveredOrders||[]).includes(o.id)} onChange={e=>{ const on=e.target.checked; setForm(f=>{ const ids=(f.coveredOrders||[]).filter(x=>x!==o.id); const next=on?[...ids,o.id]:ids; return {...f,coveredOrders:next,servedOrders:next}; }); }} />
+                      <span style={{ fontSize:12, color:T.text }}>{o.orderNo||o.id}</span>
                     </label>
                   ))}
-                  <label style={{ display:"flex", alignItems:"center", gap:6, cursor:"pointer" }}>
-                    <input type="checkbox" checked={!!form.includesStock} onChange={e=>setForm(f=>({...f,includesStock:e.target.checked}))} />
-                    <span style={{ fontSize:12, color:T.textMid }}>Stock (general)</span>
-                  </label>
                 </div>
               </div>
             </Field>
@@ -12978,14 +12964,15 @@ const PurchaseModule = ({ user, company={}, pos, setPos, purchaseReqs, setPurcha
     {(form.coveredOrders||[]).length>0 && l.matCode && (() => {
       const totalKg = l.wtOrdered>0?l.wtOrdered:l.wtRequired||0;
       if (!totalKg) return null;
-      const totalDemand = (form.coveredOrders||[]).reduce((s,oid)=>{
+      const rawDemand = (form.coveredOrders||[]).reduce((s,oid)=>{
         const ord=orders.find(o=>o.id===oid);
         return s+(ord?(ord.parts||[]).filter(p=>p.matCode===l.matCode&&(p.fabType||"").toLowerCase()==="fabricate").reduce((ss,p)=>ss+(p.clientTotalWt||0),0):0);
-      },0)||1;
+      },0);
+      const noDemand = !(rawDemand>0), totalDemand = rawDemand||1;
       const suggested = (form.coveredOrders||[]).map(oid=>{
         const ord=orders.find(o=>o.id===oid);
         const reqKg=ord?(ord.parts||[]).filter(p=>p.matCode===l.matCode&&(p.fabType||"").toLowerCase()==="fabricate").reduce((ss,p)=>ss+(p.clientTotalWt||0),0):0;
-        return {orderId:oid, kg:Math.round(totalKg*(reqKg/totalDemand)*10)/10, unit:l.unit||"MT"};
+        return {orderId:oid, kg:Math.round(totalKg*(noDemand?1/form.coveredOrders.length:reqKg/totalDemand)*10)/10, unit:l.unit||"MT"};
       });
       const allocs = ((l.orderAllocations||[]).length===suggested.length)?l.orderAllocations:suggested;
       return (
@@ -12994,7 +12981,7 @@ const PurchaseModule = ({ user, company={}, pos, setPos, purchaseReqs, setPurcha
           <div style={{ display:"flex", gap:8, flexWrap:"wrap", alignItems:"flex-end" }}>
             {allocs.map((a,ai)=>(
               <div key={a.orderId} style={{ background:T.bgCard, borderRadius:4, padding:"6px 10px", minWidth:110 }}>
-                <div style={{ fontSize:11, fontWeight:700, color:T.accentHi }}>{a.orderId}</div>
+                <div style={{ fontSize:11, fontWeight:700, color:T.accentHi }}>{orderLabel(orders,a.orderId)}</div>
                 <div style={{ display:"flex", alignItems:"center", gap:4, marginTop:4 }}>
                   <input type="number" step="0.1" value={a.kg} style={{ ...css.input, fontSize:11, padding:"2px 6px", width:70 }}
                     onChange={e=>setForm(f=>{const ls=[...f.lines];const na=[...allocs];na[ai]={...na[ai],kg:+e.target.value||0};ls[i]={...ls[i],orderAllocations:na};return {...f,lines:ls};})} />
@@ -13329,8 +13316,19 @@ const poLineAfterEdit = (line, amount, rate, materials) => {
     ...(line.orderAllocations?.length ? { orderAllocations: line.orderAllocations.map(a=>({...a, kg:r2((a.kg||0)*scale)})) } : {}) };
 };
 
+// Orders a PO's material is held for. The PO form used to have two lists: "Orders
+// Covered" (reserved stock) and "Orders Served" (did not), so POs saved with only the
+// second must still reserve at GRN.
+const poReserveOrderIds = (po) => (po.coveredOrders||[]).length ? po.coveredOrders : (po.servedOrders||[]);
+const isOpenOrder = (o) => !["cancelled","completed","closed"].includes(String(o.status||"").toLowerCase());
+const orderLabel = (orders, id) => (orders||[]).find(o=>o.id===id)?.orderNo || id;
+// Weight of a lot nobody holds yet. Offcuts stay free by rule and are never offered.
+const lotUnreservedKg = (lot) => lot.isOffcut || !["qc_hold","available","reserved","partially_reserved"].includes(lot.status) ? 0
+  : Math.max(0, Math.round(((lot.wtAvailable||0) - (lot.reservations||[]).reduce((a,x)=>a+(+x.kg||0),0))*100)/100);
+
 // ─── PO DETAIL VIEW ───────────────────────────────────────────────────────────
 const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, setPos, stock, setStock, showToast, materials, editGrnModal, setEditGrnModal, editGrnForm, setEditGrnForm, saveEditGRN, correctionsLog, setCorrectionsLog, purchaseReqs, setPurchaseReqs }) => {
+  const [poResOrder, setPoResOrder] = useState(""); // order chosen in the "not reserved" panel
   const [tab, setTab] = useState("lines");
   const [unloadGrn, setUnloadGrn] = useState(null);   // GRN record for the printable unloading sheet
   const [grnModal, setGrnModal] = useState(false);
@@ -13416,7 +13414,7 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
       if (rawLots.length>0) setStock(prev=>{
         const numberedLots = [];
         rawLots.forEach(lot=>numberedLots.push({...lot, lotNo:genLotNo([...prev, ...numberedLots], company)}));
-        const coveredOrders = po.coveredOrders||[];
+        const coveredOrders = poReserveOrderIds(po);
         const finalLots = numberedLots.map(lot => {
           if (!coveredOrders.length) return lot;
           const poLine = (po.lines||[]).find(pl=>pl.id===lot.poLineId)||{};
@@ -13452,6 +13450,24 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
     }
     showToast(`GRN saved — ${checkedLines.length} lots added to RM QC queue`);
     setGrnModal(false); setGrnForm({lines:[]}); setGrnGroupRates({});
+  };
+
+  // Hold lots already received on this PO for an order, in one go.
+  const poFreeLots = (stock||[]).filter(l=>po.id && l.poId===po.id && !(l.reservations||[]).length && lotUnreservedKg(l)>0);
+  const canReserve = can(user,"stock.issue")||can(user,"stock.allocate");
+  const reservePoLots = (orderId) => {
+    const ids = new Set(poFreeLots.map(l=>l.id));
+    setStock(prev=>prev.map(l=>{
+      const kg = ids.has(l.id) && !(l.reservations||[]).length ? lotUnreservedKg(l) : 0;
+      if (!(kg>0)) return l;
+      return { ...l,
+        reservations:[{ orderId, orderRef:orderId, kg, reservedBy:user.name, reservedAt:today(), source:"po_bulk", poId:po.id }],
+        status: l.status==="available" ? "reserved" : l.status,
+        auditLog:[...(l.auditLog||[]),{action:"reserved",orderId,wt:kg,by:user.name,date:today(),reason:`Reserved from ${po.docNo||po.id}`}] };
+    }));
+    // Later GRNs on this PO follow the same order.
+    setPos(prev=>prev.map(p=>p.id!==po.id?p:{...p, coveredOrders:[...new Set([...poReserveOrderIds(p),orderId])], servedOrders:[...new Set([...(p.servedOrders||[]),orderId])]}));
+    showToast(`${ids.size} lot(s) reserved for ${orderLabel(orders,orderId)}`);
   };
 
   const cancelPO = () => {
@@ -13598,7 +13614,21 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
         <Badge color={poStatusBadge[po.status]||"gray"}>{po.status?.replace("_"," ")}</Badge>
       </div>
       <div style={{ fontSize:18, fontWeight:800, color:T.text, marginBottom:2 }}>{po.vendorName}</div>
-      <div style={{ fontSize:12, color:T.textMid, marginBottom:8 }}>PO Date: {fmt.date(po.poDate)} · Expected: {fmt.date(po.expectedDelivery)}</div>
+      <div style={{ fontSize:12, color:T.textMid, marginBottom:8 }}>PO Date: {fmt.date(po.poDate)} · Expected: {fmt.date(po.expectedDelivery)}{poReserveOrderIds(po).length>0&&<> · For: <strong style={{color:T.text}}>{poReserveOrderIds(po).map(id=>orderLabel(orders,id)).join(", ")}</strong></>}</div>
+      {canReserve && setStock && poFreeLots.length>0 && (()=>{
+        const pick = poResOrder || poReserveOrderIds(po)[0] || "";
+        const kg = poFreeLots.reduce((a,l)=>a+lotUnreservedKg(l),0);
+        return (
+          <div style={{ ...css.card, border:`1px solid ${T.amber}`, background:T.amberBg, padding:"10px 14px", marginBottom:12, display:"flex", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+            <span style={{ fontSize:12, color:T.text }}><strong>{poFreeLots.length} lot{poFreeLots.length!==1?"s":""} from this PO not reserved</strong> · {fmt.num(Math.round(kg))} kg free for any order</span>
+            <select value={pick} onChange={e=>setPoResOrder(e.target.value)} style={{ ...css.input, width:200, fontSize:12, marginLeft:"auto" }}>
+              <option value="">Select order…</option>
+              {(orders||[]).filter(o=>isOpenOrder(o)||o.id===pick).map(o=><option key={o.id} value={o.id}>{o.orderNo||o.id}</option>)}
+            </select>
+            <button disabled={!pick} onClick={()=>reservePoLots(pick)} style={{ ...css.btn.primary, opacity:pick?1:0.5 }}>Reserve all for this order</button>
+          </div>
+        );
+      })()}
       <div style={{ display:"flex", gap:10, marginBottom:16, flexWrap:"wrap" }}>
         <StatCard label="Lines" value={po.lines?.length||0} color={T.text} />
         <StatCard label="Total Value" value={fmt.currency(totalVal)} color={T.green} />
@@ -15789,7 +15819,7 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
       const borrow = { fromOrderId:entry.orderId, toOrderId:borForm.toOrderId||"", kg:entry.kg,
         date:today(), by:user.name, decision:borForm.decision, prId:prId||"" };
       return { ...s, reservations:newRes,
-        status: newRes.length===0 ? "available" : "reserved",
+        status: ["available","reserved","partially_reserved"].includes(s.status) ? (newRes.length===0 ? "available" : "reserved") : s.status,
         borrows:[...(s.borrows||[]), borrow],
         auditLog:[...(s.auditLog||[]),{action:"reservation_released",orderId:entry.orderId,wt:entry.kg,by:user.name,date:today(),
           reason:`Released${borForm.toOrderId?` for ${borForm.toOrderId}`:""} · replenish: ${borForm.decision}${prId?` (${prId})`:""}`}]
