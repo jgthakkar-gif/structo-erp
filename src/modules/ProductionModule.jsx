@@ -6303,6 +6303,15 @@ const currentMrpBatches = (nestingBatches, scope) => {
 // "some sheet of the nine", never the fifth physical sheet — so nothing here ever
 // has to decide WHICH sheet, only HOW MANY and FROM WHICH LOT.
 const normSheetDim = (d) => String(d||"").toUpperCase().replace(/\s+/g,"").replace(/[*×]/g,"X");
+// Matching key for a stock size. The nesting engine needs a width for bars, so it is
+// always sent 100 and bars come back as "12000X100"; a CSV or hand-entered lot says
+// "12000". Same bar. Only that placeholder is dropped, and never for plate, where
+// both numbers are real.
+const stockDimKey = (dim, matCode, section) => {
+  const d = normSheetDim(dim);
+  if (!(matCode||section) || isPlateMatCode(matCode) || isPlateSection(section)) return d;
+  return d.replace(/^(\d+(?:\.\d+)?)(?:MM)?(?:X100(?:MM)?)?$/, "$1");
+};
 
 // Weight of one sheet in a lot. Prefer the lot's own stored figure — it comes
 // from the GRN and is correct even where calcSheetWt is not (flats).
@@ -6386,9 +6395,9 @@ const lotCommittedSheets = ({ lot, orderId, orderIds, releases }) => {
 // to THIS order. `suggested` fills oldest-lot-first up to what is needed; it is a
 // starting point, always editable.
 const buildLotRowsForDim = ({ stock, matCode, section, sheetDim, sheetsNeeded, orderId, orderIds, releases }) => {
-  const want = normSheetDim(sheetDim);
+  const want = stockDimKey(sheetDim, matCode, section);
   const lots = lotsForMaterial(stock, matCode, section)
-    .filter(l => !want || normSheetDim(l.sheetDim) === want)
+    .filter(l => !want || stockDimKey(l.sheetDim, matCode, section) === want)
     .sort((a,b) => String(a.receivedDate||"").localeCompare(String(b.receivedDate||"")) ||
                    String(a.lotNo||"").localeCompare(String(b.lotNo||"")));
   let remaining = +sheetsNeeded||0;
@@ -6420,7 +6429,7 @@ const buildLotAllocation = ({ units, stock, matCode, section, orderId, orderIds,
   // into one bucket.
   (units||[]).forEach(u => {
     const dim = u.sheetDim || u.dimensions || "";
-    const k = normSheetDim(dim);
+    const k = stockDimKey(dim, matCode, section);
     if (!byDim[k]) byDim[k] = { sheetDim: dim, units: [] };
     byDim[k].units.push(u);
   });

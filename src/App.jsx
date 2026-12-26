@@ -2077,7 +2077,7 @@ const calcGrnWtPU = (pl, materials) => {
     if (!pl.isPlate && materials) {
       const lib = materials.find(m=>
         (m.sectionType||'').toLowerCase()===(pl.sectionType||'').toLowerCase()&&
-        normSz(m.size)===normSz(pl.size||'')&&
+        normSize(m.size)===normSize(pl.size||'')&&
         (m.grade||'').toLowerCase()===(pl.grade||'').toLowerCase()
       );
       if (lib?.wtPerMetre && len>0) return (len/1000)*lib.wtPerMetre;
@@ -2184,9 +2184,9 @@ const buildStockLots = (grnForm, po, grnId, ts, purchaseReqs=[]) => {
       unit: poLine.unit||"MT",
       sheetLength: poLine.sheetLength||poLine.length||null,
       sheetWidth:  poLine.sheetWidth||poLine.width||null,
-      sheetDim:    poLine.sheetDim||"",
-      sheetCount:  poLine.qty||poLine.qtyOrdered||0,
-      sheetWt:     poLine.wtPerSheet||0,
+      sheetDim:    poLineDim(poLine),
+      sheetCount:  (isByWeightLine(poLine)&&l.rcvgQty)||poLine.qty||poLine.qtyOrdered||0,
+      sheetWt:     poLine.wtPerSheet||l.pieceWt||0,
       length: poLine.sheetLength||poLine.length||null,
       width:  poLine.sheetWidth||poLine.width||null,
       calculatedWt: l.calculatedWt||l.wtReceived||0,
@@ -2240,9 +2240,9 @@ const buildStockLots = (grnForm, po, grnId, ts, purchaseReqs=[]) => {
         length:poLine.length||null, width:poLine.width||null,
         sheetLength: poLine.sheetLength||poLine.length||null,
         sheetWidth:  poLine.sheetWidth||poLine.width||null,
-        sheetDim:    poLine.sheetDim||"",
-        sheetCount:  poLine.qty||poLine.qtyOrdered||0,
-        sheetWt:     poLine.wtPerSheet||0,
+        sheetDim:    poLineDim(poLine),
+        sheetCount:  (isByWeightLine(poLine)&&hs.qty)||poLine.qty||poLine.qtyOrdered||0,
+        sheetWt:     poLine.wtPerSheet||grnLine.pieceWt||0,
         calculatedWt:hs.wt, actualWt:hs.wt, variance:0,
       });
     });
@@ -11494,7 +11494,7 @@ const PurchaseModule = ({ user, company={}, pos, setPos, purchaseReqs, setPurcha
 
       {pos.filter(po => showCancelled || po.status !== "cancelled").map(po => {
         const totalVal = po.lines.reduce((s,l)=>s+(l.totalPrice||0),0);
-        const totalWtOrd = po.lines.reduce((s,l)=>s+resolvePoLineWt(l),0);
+        const totalWtOrd = po.lines.reduce((s,l)=>s+resolvePoLineWt(l, materials),0);
         const _grnWt = (g) => g.totalActualWt || (g.lines||[]).reduce((s,l)=>s+(l.actualWt||l.wtReceived||0),0);
         const totalWtRec = (po.grns||[]).filter(g=>g.status!=='reversed').reduce((s,g)=>s+_grnWt(g),0);
         return (
@@ -13271,14 +13271,63 @@ const PurchaseModule = ({ user, company={}, pos, setPos, purchaseReqs, setPurcha
   );
 };
 
-// Resolve wtOrdered for legacy PO lines where wtPerSheet was 0 (sections created before fix)
-const resolvePoLineWt = (pl) => {
-  if (pl.wtOrdered > 0) return pl.wtOrdered;
-  const wps = sheetWt(pl.matCode, pl.sheetDim||pl.description||"");
-  return wps > 0 ? Math.round(wps * (pl.qty||0) * 100) / 100 : 0;
+// Sheet/bar size of a PO line. PR and nesting POs store it as sheetDim; CSV-imported
+// and hand-entered lines hold it as separate length/width fields.
+const poLineDim = (pl) => {
+  if (pl.sheetDim) return pl.sheetDim;
+  const len = +(pl.sheetLength||pl.length||pl.stdLength||0), wid = +(pl.sheetWidth||pl.width||0);
+  const isPlate = pl.isPlate || isPlateSection(pl.sectionType||pl.section||"");
+  if (len>0 && isPlate) return wid>0 ? `${len}X${wid}` : "";
+  return len>0 ? String(len) : "";
 };
-const resolvePoLineWtPS = (pl) =>
-  pl.wtPerSheet || sheetWt(pl.matCode, pl.sheetDim||pl.description||"");
+// Ordered by kg: qty is an estimated piece count, so unit "KG" describes the
+// weight and must never be printed beside the piece count.
+const isByWeightLine = (pl) => pl.orderMode==="ByWeight";
+const poLineQtyUnit = (pl) => isByWeightLine(pl) && (pl.unit||"").toUpperCase()==="KG" ? "pcs" : (pl.unit||"");
+const fmtRate = (n) => `₹${new Intl.NumberFormat("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2}).format(n||0)}`;
+// Weight of one sheet/bar. materials is passed in: these are module-level functions
+// and cannot see the sheetWt helper that lives inside PurchaseModule.
+const resolvePoLineWtPS = (pl, materials) => {
+  if (pl.wtPerSheet) return pl.wtPerSheet;
+  // qty in MT/kg is a weight, not a count: a per-piece weight must not multiply it
+  if (!isByWeightLine(pl) && ["MT","T","KG"].includes((pl.unit||"MT").toUpperCase())) return 0;
+  return resolveMatWt(materials, pl.matCode, poLineDim(pl)||pl.description||"");
+};
+// Resolve wtOrdered for legacy PO lines where wtPerSheet was 0 (sections created before fix)
+const resolvePoLineWt = (pl, materials) => {
+  if (pl.wtOrdered > 0) return pl.wtOrdered;
+  return Math.round(resolvePoLineWtPS(pl, materials) * (pl.qty||0) * 100) / 100;
+};
+// Calculated weight of q pieces on a by-weight line: real piece weight, capped at the
+// balance because the ordered piece count is rounded up. No size known → full balance.
+const byWeightCalcWt = (pl, q, materials) => {
+  const bal = Math.max(0, resolvePoLineWt(pl, materials) - (pl.wtReceived||0));
+  const each = resolvePoLineWtPS(pl, materials);
+  return Math.round((each>0 ? Math.min(each*q, bal) : bal)*100)/100;
+};
+
+// Result of editing a PO line. amount = kg on a by-weight line, else the line's qty;
+// rate follows the line's pricing (per kg or per unit).
+const poLineAfterEdit = (line, amount, rate, materials) => {
+  const r2 = (n) => Math.round(n*100)/100;
+  const oldQty = line.qtyOrdered||line.qty||0, oldWt = resolvePoLineWt(line, materials);
+  let qty = amount, wt;
+  if (isByWeightLine(line)) {
+    wt = amount;
+    const each = resolvePoLineWtPS(line, materials);
+    qty = each>0 ? Math.ceil(wt/each - 1e-6) : (oldWt>0 ? Math.ceil(oldQty*wt/oldWt - 1e-6) : oldQty);
+  } else {
+    wt = oldQty>0 ? r2(oldWt/oldQty*amount) : oldWt;
+  }
+  const perKg = line.pricingMethod==="PerKg";
+  const totalPrice = r2((perKg ? wt : qty)*rate);
+  const scale = oldWt>0 ? wt/oldWt : 1;
+  return { ...line, qty, qtyOrdered:qty, wtOrdered:wt, unitPrice:rate, unitRate:rate, totalPrice,
+    wtRequired: line.wtRequired ? wt : line.wtRequired,
+    effectiveRateKg: wt>0 ? r2(totalPrice/wt) : 0,
+    effectiveRateUnit: perKg ? (qty>0 ? r2(totalPrice/qty) : 0) : rate,
+    ...(line.orderAllocations?.length ? { orderAllocations: line.orderAllocations.map(a=>({...a, kg:r2((a.kg||0)*scale)})) } : {}) };
+};
 
 // ─── PO DETAIL VIEW ───────────────────────────────────────────────────────────
 const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, setPos, stock, setStock, showToast, materials, editGrnModal, setEditGrnModal, editGrnForm, setEditGrnForm, saveEditGRN, correctionsLog, setCorrectionsLog, purchaseReqs, setPurchaseReqs }) => {
@@ -13512,28 +13561,28 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
     const hasGrnAgainstLine = (po.grns||[]).filter(g=>g.status!=="reversed")
       .some(g=>(g.lines||[]).some(l=>l.poLineId===line.id));
     if (hasGrnAgainstLine) return showToast("Cannot edit — GRN already raised against this line. Edit the GRN instead.","amber");
-    const newQty = parseFloat(editPoLineForm.qty)||line.qty||0;
-    const newRate = parseFloat(editPoLineForm.rate)||line.unitRate||0;
-    const newTotal = +(newQty * newRate).toFixed(2);
+    const amount = parseFloat(editPoLineForm.qty), rate = parseFloat(editPoLineForm.rate);
+    if (!(amount>0) || !(rate>0)) return showToast(`${isByWeightLine(line)?"Weight":"Quantity"} and rate must both be more than 0`,"amber");
+    const upd = poLineAfterEdit(line, amount, rate, materials);
+    const snap = (x) => ({ qty:x.qty, wtOrdered:x.wtOrdered, unitRate:x.unitPrice, totalPrice:x.totalPrice });
     setPos(prev=>prev.map(p=>p.id!==po.id?p:{
       ...p, lines:p.lines.map(l=>l.id!==line.id?l:{
-        ...l, qty:newQty, unitRate:newRate, totalPrice:newTotal,
+        ...upd,
         editHistory:[...(l.editHistory||[]),{
           by:user.name, date:today(), reason:editPoLineReason,
-          from:{qty:line.qty,unitRate:line.unitRate,totalPrice:line.totalPrice},
-          to:{qty:newQty,unitRate:newRate,totalPrice:newTotal}
+          from:snap(line), to:snap(upd)
         }]
       })
     }));
     if (setCorrectionsLog) setCorrectionsLog(prev=>[...prev, createCorrectionEntry({
       action:"po-line-edited", entityId:line.id, entityType:"po_line",
-      fromValue:{qty:line.qty,rate:line.unitRate}, toValue:{qty:newQty,rate:newRate},
+      fromValue:snap(line), toValue:snap(upd),
       reason:editPoLineReason, triggeredBy:user
     })]);
     showToast("PO line updated"); setEditPoLineModal(null); setEditPoLineForm({}); setEditPoLineReason("");
   };
 
-  const totalWtOrd = po.lines?.reduce((s,l)=>s+resolvePoLineWt(l),0)||0;
+  const totalWtOrd = po.lines?.reduce((s,l)=>s+resolvePoLineWt(l, materials),0)||0;
   const totalVal = po.lines?.reduce((s,l)=>s+(l.totalPrice||0),0)||0;
   // Compute from non-reversed GRNs — always accurate regardless of line wtReceived state
   const grnWt = (g) => g.totalActualWt || (g.lines||[]).reduce((s,l)=>s+(l.actualWt||l.wtReceived||0),0);
@@ -13678,15 +13727,17 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
         {canEdit && tab==="grns" && po.status!=="cancelled" && <button onClick={()=>{
           const yr=new Date().getFullYear();
           const preview=po.vendorCode?genBatchNo(po.vendorCode,pos,yr):"";
-          const autoLines=(po.lines||[]).filter(pl=>resolvePoLineWt(pl)>(pl.wtReceived||0)).map(pl=>{
+          const autoLines=(po.lines||[]).filter(pl=>resolvePoLineWt(pl, materials)>(pl.wtReceived||0)).map(pl=>{
             const balQty=Math.max(0,(pl.qtyOrdered||pl.qty||0)-(pl.qtyReceived||0));
-            const resolvedWtOrd=resolvePoLineWt(pl);
+            const resolvedWtOrd=resolvePoLineWt(pl, materials);
             const balWt=Math.round(resolvedWtOrd-(pl.wtReceived||0));
-            const wtPS=resolvePoLineWtPS(pl);
-            const calcWt=wtPS>0?Math.round(wtPS*balQty*100)/100:Math.max(0,balWt);
+            const wtPS=resolvePoLineWtPS(pl, materials);
+            const dim=poLineDim(pl);
+            const calcWt=isByWeightLine(pl)?Math.max(0,Math.round((resolvedWtOrd-(pl.wtReceived||0))*100)/100):wtPS>0?Math.round(wtPS*balQty*100)/100:Math.max(0,balWt);
             return {
               poLineId:pl.id,
-              materialDesc:pl.itemCode||pl.matCode||`${pl.sectionType||""} ${pl.size||""}`.trim(),
+              materialDesc:(!pl.sheetDim&&pl.matCode&&dim)?`${pl.matCode}/${dim}`:(pl.itemCode||pl.matCode||`${pl.sectionType||""} ${pl.size||""}`.trim()),
+              pieceWt:wtPS,
               checked:true,
               rcvgQty:balQty,
               calculatedWt:calcWt,
@@ -13870,27 +13921,27 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
                 <tr key={l.id} style={{ background:i%2===0?"transparent":T.bg }}>
                   <TD mono color={T.textLow}>{i+1}</TD>
                   <TD><span style={{fontFamily:T.fontMono,fontSize:11,color:l.matLibId?T.accentHi:T.text}}>{l.sectionType||l.section||"—"}</span></TD>
-                  <TD mono>{l.size||"—"}</TD>
+                  <TD mono>{l.size||"—"}{poLineDim(l)&&<div style={{color:T.textLow,fontSize:10}}>{poLineDim(l)}</div>}</TD>
                   <TD>{l.grade||"—"}</TD>
                   <TD right mono>
                     {(l.orderMode||"ByUnits")==="ByWeight"
-                      ? <>{fmt.num(resolvePoLineWt(l))} kg <span style={{color:T.textLow,fontSize:11}}>(≈ {l.qtyOrdered||l.qty} {l.unit==="KG"?"pcs":l.unit||"pcs"})</span></>
-                      : <>{l.qtyOrdered||l.qty} {l.unit||"MT"} <span style={{color:T.textLow,fontSize:11}}>({fmt.num(Math.round(resolvePoLineWt(l)))} kg){!l.wtOrdered&&resolvePoLineWt(l)>0&&<span style={{color:T.amber}}> ↻</span>}</span></>
+                      ? <>{fmt.num(resolvePoLineWt(l, materials))} kg <span style={{color:T.textLow,fontSize:11}}>(≈ {l.qtyOrdered||l.qty} {l.unit==="KG"?"pcs":l.unit||"pcs"})</span></>
+                      : <>{l.qtyOrdered||l.qty} {l.unit||"MT"} <span style={{color:T.textLow,fontSize:11}}>({fmt.num(Math.round(resolvePoLineWt(l, materials)))} kg){!l.wtOrdered&&resolvePoLineWt(l, materials)>0&&<span style={{color:T.amber}}> ↻</span>}</span></>
                     }
                   </TD>
-                  <TD right mono>{fmt.currency(l.unitPrice)}</TD>
+                  <TD right mono>{fmtRate(l.unitPrice)}</TD>
                   <TD><span style={{fontSize:11,color:T.textMid}}>{l.pricingMethod||"PerUnit"}</span></TD>
                   <TD right mono>
-                    {l.effectiveRateKg>0?`₹${Number(l.effectiveRateKg).toFixed(1)}/kg`:"—"}
-                    {l.pricingMethod==="PerKg"&&l.effectiveRateUnit>0&&<div style={{color:T.textLow,fontSize:10}}>₹{fmt.num(Math.round(l.effectiveRateUnit))}/{l.unit||"unit"}</div>}
+                    {l.effectiveRateKg>0?`${fmtRate(l.effectiveRateKg)}/kg`:"—"}
+                    {l.pricingMethod==="PerKg"&&l.effectiveRateUnit>0&&<div style={{color:T.textLow,fontSize:10}}>{isByWeightLine(l)?"≈ ":""}₹{fmt.num(Math.round(l.effectiveRateUnit))}/{isByWeightLine(l)?"pc":(l.unit||"unit")}</div>}
                   </TD>
                   <TD right mono bold color={T.green}>{fmt.currency(l.totalPrice)}</TD>
-                  <TD right mono>{fmt.num(resolvePoLineWt(l))}{!l.wtOrdered&&resolvePoLineWt(l)>0&&<span style={{color:T.amber,fontSize:10,marginLeft:2}}>↻</span>}</TD>
+                  <TD right mono>{fmt.num(resolvePoLineWt(l, materials))}{!l.wtOrdered&&resolvePoLineWt(l, materials)>0&&<span style={{color:T.amber,fontSize:10,marginLeft:2}}>↻</span>}</TD>
                   <TD right mono color={l.wtReceived>0?T.green:T.textLow}>{fmt.num(l.wtReceived||0)}</TD>
                   <TD><Badge color={l.status==="fully_received"?"green":l.status==="partially_received"?"amber":l.status==="pending"?"gray":"red"}>{l.status?.replace("_"," ")}</Badge>{l.wtSource==="manual"&&<span style={{marginLeft:4}}><Badge color="amber">Manual wt</Badge></span>}</TD>
                   <TD>
                     {can(user,"purchase.edit_po")&&l.status!=="fully_received"&&(
-                      <button onClick={()=>{setEditPoLineModal(l);setEditPoLineForm({qty:l.qtyOrdered||l.qty||"",rate:l.unitRate||l.effectiveRateKg||""});setEditPoLineReason("");}}
+                      <button onClick={()=>{setEditPoLineModal(l);setEditPoLineForm({qty:isByWeightLine(l)?resolvePoLineWt(l, materials):(l.qtyOrdered||l.qty||""),rate:l.unitPrice||l.unitRate||""});setEditPoLineReason("");}}
                         style={{...css.btn.sm,fontSize:10}}>✏ Edit</button>
                     )}
                   </TD>
@@ -14183,8 +14234,16 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
                           <td style={{ padding:"4px 8px", fontFamily:T.fontMono, color:T.text }}>{l.materialDesc||pl.sheetDim||pl.description||pl.size||"—"}</td>
                           <td style={{ padding:"4px 8px", textAlign:"right", fontFamily:T.fontMono, color:T.textMid }}>{poQty}</td>
                           <td style={{ padding:"3px 6px", textAlign:"right" }}>
-                            <input type="number" min={0} max={poQty} value={l.rcvgQty||""} disabled={!isChecked}
+                            <input type="number" min={0} max={poQty||undefined} value={l.rcvgQty||""} disabled={!isChecked}
                               onChange={e=>{
+                                if (isByWeightLine(pl)) {
+                                  // actual follows the count until someone types a weighed figure
+                                  const n=poQty>0?Math.min(+e.target.value,poQty):+e.target.value;
+                                  const c=byWeightCalcWt(pl,n,materials);
+                                  const a=l.wtEdited?(l.actualWt||0):c;
+                                  updLine(i,{rcvgQty:n,calculatedWt:c,actualWt:a,wtReceived:a,variance:Math.round(a-c),lineValue:Math.round(a*(l.rate||0)*100)/100});
+                                  return;
+                                }
                                 const q=Math.min(+e.target.value,poQty);
                                 const wtPS=pl.wtPerSheet||0;
                                 const wtPU=calcGrnWtPU(pl,materials);
@@ -14426,21 +14485,25 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
       {/* Edit PO Line Modal */}
       {editPoLineModal&&(
         <Modal title={`Edit PO Line — ${editPoLineModal.sectionType||""} ${editPoLineModal.size||""} ${editPoLineModal.grade||""}`} onClose={()=>setEditPoLineModal(null)} width={460}>
-          <InfoBanner color="amber">This line has no GRN raised against it yet. You can edit qty or rate.</InfoBanner>
+          <InfoBanner color="amber">This line has no GRN raised against it yet. You can edit {isByWeightLine(editPoLineModal)?"weight":"qty"} or rate.</InfoBanner>
           <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,margin:"12px 0"}}>
-            <Field label={`Quantity (${editPoLineModal.unit||"MT"})`}>
+            <Field label={isByWeightLine(editPoLineModal)?"Weight ordered (kg)":`Quantity (${editPoLineModal.unit||"MT"})`}>
               <Input type="number" value={editPoLineForm.qty||""} onChange={e=>setEditPoLineForm(f=>({...f,qty:e.target.value}))} />
             </Field>
-            <Field label="Rate (₹/unit)">
+            <Field label={editPoLineModal.pricingMethod==="PerKg"?"Rate (₹/kg)":"Rate (₹/unit)"}>
               <Input type="number" value={editPoLineForm.rate||""} onChange={e=>setEditPoLineForm(f=>({...f,rate:e.target.value}))} />
             </Field>
           </div>
-          {editPoLineForm.qty&&editPoLineForm.rate&&(
-            <div style={{fontSize:12,color:T.textMid,marginBottom:12}}>
-              New total: <span style={{fontFamily:T.fontMono,fontWeight:700,color:T.green}}>₹{fmt.currency(parseFloat(editPoLineForm.qty)*parseFloat(editPoLineForm.rate))}</span>
-              <span style={{marginLeft:12,color:T.textLow}}>was ₹{fmt.currency(editPoLineModal.totalPrice)}</span>
-            </div>
-          )}
+          {+editPoLineForm.qty>0&&+editPoLineForm.rate>0&&(()=>{
+            const u = poLineAfterEdit(editPoLineModal, +editPoLineForm.qty, +editPoLineForm.rate, materials);
+            return (
+              <div style={{fontSize:12,color:T.textMid,marginBottom:12}}>
+                New total: <span style={{fontFamily:T.fontMono,fontWeight:700,color:T.green}}>{fmt.currency(u.totalPrice)}</span>
+                <span style={{marginLeft:12,color:T.textLow}}>was {fmt.currency(editPoLineModal.totalPrice)}</span>
+                {isByWeightLine(editPoLineModal)&&u.qty>0&&<span style={{marginLeft:12}}>≈ {fmt.num(u.qty)} pcs</span>}
+              </div>
+            );
+          })()}
           <Field label="Reason for change (mandatory)">
             <Input value={editPoLineReason} onChange={e=>setEditPoLineReason(e.target.value)} placeholder="e.g. Rate revised after negotiation" />
           </Field>
@@ -14577,7 +14640,7 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
         const mailBody = [
           `Dear ${vendor.name||"Supplier"},`, ``,
           `Please find our Purchase Order ${po.docNo||po.id} dated ${fmt.date(po.poDate)}.`, ``,
-          ...(po.lines||[]).map(l=>`- ${l.matCode}${l.sheetDim?` (${l.sheetDim})`:""} : ${fmt.num(l.wtOrdered||0)} kg`),
+          ...(po.lines||[]).map(l=>`- ${l.matCode}${poLineDim(l)?` (${poLineDim(l)})`:""} : ${fmt.num(l.wtOrdered||0)} kg`),
           ``, `Taxable: ${fmt.currency(taxable)}`,
           g.intra?`CGST ${rate/2}%: ${fmt.currency(g.cgst)}   SGST ${rate/2}%: ${fmt.currency(g.sgst)}`:`IGST ${rate}%: ${fmt.currency(g.igst)}`,
           `Total incl. GST: ${fmt.currency(g.total)}`, ``,
@@ -14655,7 +14718,7 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
                       <tbody>{byOrd[oid].map((r,ri)=>(
                         <tr key={ri} style={{ borderBottom:"1px solid #E2E8F0" }}>
                           <td style={{ padding:"4px 8px", fontFamily:T.fontMono }}>{r.l.matCode}</td>
-                          <td style={{ padding:"4px 8px" }}>{r.l.sheetDim||"—"}</td>
+                          <td style={{ padding:"4px 8px" }}>{poLineDim(r.l)||"—"}</td>
                           <td style={{ padding:"4px 8px", textAlign:"right" }}>{r.l.qty||r.l.qtyOrdered||"—"}</td>
                           <td style={{ padding:"4px 8px", textAlign:"right", fontFamily:T.fontMono }}>{fmt.num(Math.round(r.kg))}</td>
                         </tr>
@@ -14678,10 +14741,10 @@ const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, se
                     <tr key={li} style={{ borderBottom:"1px solid #E2E8F0" }}>
                       <td style={{ padding:"5px 8px" }}>{li+1}</td>
                       <td style={{ padding:"5px 8px", fontFamily:T.fontMono }}>{l.matCode}</td>
-                      <td style={{ padding:"5px 8px" }}>{l.sheetDim||"—"}</td>
-                      <td style={{ padding:"5px 8px", textAlign:"right" }}>{l.qty||l.qtyOrdered||"—"} {l.unit||""}</td>
+                      <td style={{ padding:"5px 8px" }}>{poLineDim(l)||"—"}</td>
+                      <td style={{ padding:"5px 8px", textAlign:"right" }}>{isByWeightLine(l)&&l.qty?"≈ ":""}{l.qty||l.qtyOrdered||"—"} {poLineQtyUnit(l)}</td>
                       <td style={{ padding:"5px 8px", textAlign:"right", fontFamily:T.fontMono }}>{fmt.num(l.wtOrdered||0)}</td>
-                      <td style={{ padding:"5px 8px", textAlign:"right", fontFamily:T.fontMono }}>{l.unitPrice?fmt.currency(l.unitPrice):"—"}</td>
+                      <td style={{ padding:"5px 8px", textAlign:"right", fontFamily:T.fontMono }}>{l.unitPrice?fmtRate(l.unitPrice):"—"}</td>
                       <td style={{ padding:"5px 8px", textAlign:"right", fontFamily:T.fontMono }}>{fmt.currency(l.totalPrice||0)}</td>
                     </tr>
                   ))}</tbody>
