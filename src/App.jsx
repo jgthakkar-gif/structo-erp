@@ -13326,6 +13326,26 @@ const orderLabel = (orders, id) => (orders||[]).find(o=>o.id===id)?.orderNo || i
 const lotUnreservedKg = (lot) => lot.isOffcut || !["qc_hold","available","reserved","partially_reserved"].includes(lot.status) ? 0
   : Math.max(0, Math.round(((lot.wtAvailable||0) - (lot.reservations||[]).reduce((a,x)=>a+(+x.kg||0),0))*100)/100);
 
+// Where a lot's remaining weight stands. Every kg of wtAvailable lands in exactly one
+// of free / reserved / qc, so the stock screen's totals always add up. Reservations are
+// capped at the balance: once part of a lot is allocated its reservation is not reduced.
+const STOCK_HOLD = new Set(["qc_hold","pending_offcut_verification","pending_store"]);
+const STOCK_GONE = new Set(["rejected","returned","written_off","consumed"]);
+const lotResKg = (r) => +r?.kg || +r?.wt || 0;
+const lotSplit = (lot) => {
+  const r2 = (n) => Math.round(n*100)/100;
+  const avail = STOCK_GONE.has(lot.status) ? 0 : Math.max(0, +lot.wtAvailable||0);
+  const hold = STOCK_HOLD.has(lot.status);
+  const byOrder = new Map(); let left = avail;
+  (lot.reservations||[]).filter(x=>x&&x.orderId).forEach(x=>{
+    const kg = r2(Math.min(left, lotResKg(x)));
+    if (kg>0) { byOrder.set(x.orderId, r2((byOrder.get(x.orderId)||0)+kg)); left = r2(left-kg); }
+  });
+  const held = [...byOrder].map(([orderId,kg])=>({orderId,kg}));
+  const heldKg = r2(held.reduce((a,x)=>a+x.kg,0));
+  return { avail, hold, held, unheld:left, free:hold?0:left, reserved:hold?0:heldKg, qc:hold?avail:0 };
+};
+
 // ─── PO DETAIL VIEW ───────────────────────────────────────────────────────────
 const PODetail = ({ po, onBack, user, company={}, vendors=[], orders=[], pos, setPos, stock, setStock, showToast, materials, editGrnModal, setEditGrnModal, editGrnForm, setEditGrnForm, saveEditGRN, correctionsLog, setCorrectionsLog, purchaseReqs, setPurchaseReqs }) => {
   const [poResOrder, setPoResOrder] = useState(""); // order chosen in the "not reserved" panel
@@ -15638,6 +15658,8 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
   const [orderFilter, setOrderFilter] = useState([]);   // orderIds — reserved-for filter
   const [makeLot, setMakeLot] = useState(null);         // lot whose make is being entered
   const [makeForm, setMakeForm] = useState({});
+  const [stockView, setStockView] = useState("material"); // "material" | "order"
+  const [openGroup, setOpenGroup] = useState("");       // expanded material/order card
   const [resPop, setResPop] = useState("");             // lotId whose reservation list is open
 
   const yr = new Date().getFullYear();
@@ -15647,7 +15669,7 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
   const canRelease  = can(user,"stock.issue")||can(user,"stock.allocate");
 
   const totals = {
-    available: stock.reduce((s,x)=>s+(x.wtAvailable||0),0),
+    ...stock.reduce((a,x)=>{ const w=lotSplit(x); a.free+=w.free; a.reserved+=w.reserved; a.qc+=w.qc; if(w.free>0)a.nFree++; if(w.reserved>0)a.nRes++; if(w.hold)a.nQc++; return a; },{free:0,reserved:0,qc:0,nFree:0,nRes:0,nQc:0}),
     allocated: stock.reduce((s,x)=>s+(x.wtAllocated||0),0),
     issued:    stock.reduce((s,x)=>s+(x.wtIssued||0),0),
     consumed:  stock.reduce((s,x)=>s+(x.wtConsumed||0),0),
@@ -15661,14 +15683,19 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
   };
   // Who is this lot held for, and how much. One place, so the badge, the popover and
   // the order filter can never disagree.
-  const lotReservations = (s) => (s.reservations||[]).filter(r=>r&&r.orderId).map(r=>({
+  const lotReservations = (s) => lotSplit(s).held.map(r=>({
     orderId:r.orderId,
     orderNo:(orders||[]).find(o=>o.id===r.orderId)?.orderNo || r.orderId,
-    kg:+r.kg||0, sheets:resSheets(s, +r.kg||0),
+    kg:r.kg, sheets:resSheets(s, r.kg),
   }));
 
+  // One test per tab, used by both the list and the count on the tab.
+  const inTab = (s, f) => f==="all" ? true : f==="offcuts" ? !!s.isOffcut
+    : f==="available" ? lotSplit(s).free>0
+    : f==="reserved" ? lotSplit(s).held.length>0
+    : f==="qc_hold" ? lotSplit(s).hold : s.status===f;
   const filtered = stock.filter(s => {
-    const ms = filter==="all" || (filter==="offcuts"?s.isOffcut:filter==="reserved"?(s.reservations||[]).length>0:s.status===filter);
+    const ms = inTab(s, filter);
     const mq = !search || [s.lotNo,s.batchNo,s.matCode,(s.sectionType||s.section),s.size,s.grade,s.vendorName,s.heatNo,lotMake(s)].some(v=>(v||"").toLowerCase().includes(search.toLowerCase()));
     // Order filter is a UNION: pick two orders and you see everything held for
     // either, which is the question being asked ("what is sitting for these jobs").
@@ -15898,10 +15925,10 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
           const fam = s.sectionType || (s.matCode||"").split("/")[0] || "OTHER";
           if(!grp[fam]) grp[fam] = {};
           const mc = s.matCode || [s.sectionType||s.section, s.size].filter(Boolean).join(" ") + " (uncoded)" || "?";
-          if(!grp[fam][mc]) grp[fam][mc] = { lots:0, avail:0, reserved:0, issued:0 };
+          if(!grp[fam][mc]) grp[fam][mc] = { lots:0, avail:0, reserved:0, qc:0, issued:0 };
           const g = grp[fam][mc];
-          g.lots += 1; g.avail += s.wtAvailable||0; g.issued += s.wtIssued||0;
-          g.reserved += (s.reservations||[]).reduce((a,r)=>a+(r.kg||0),0);
+          const w = lotSplit(s);
+          g.lots += 1; g.avail += w.free; g.reserved += w.reserved; g.qc += w.qc; g.issued += s.wtIssued||0;
         });
         const conGrp = {};
         (consumables||[]).forEach(c=>{
@@ -15918,11 +15945,11 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
             {ovOpen && (
               <div style={{ padding:"10px 16px" }}>
                 {Object.entries(grp).sort().map(([fam, codes])=>{
-                  const tot = Object.values(codes).reduce((a,g)=>({avail:a.avail+g.avail,reserved:a.reserved+g.reserved,issued:a.issued+g.issued,lots:a.lots+g.lots}),{avail:0,reserved:0,issued:0,lots:0});
+                  const tot = Object.values(codes).reduce((a,g)=>({avail:a.avail+g.avail,reserved:a.reserved+g.reserved,qc:a.qc+g.qc,issued:a.issued+g.issued,lots:a.lots+g.lots}),{avail:0,reserved:0,qc:0,issued:0,lots:0});
                   return (
                     <div key={fam} style={{ marginBottom:10 }}>
                       <div style={{ fontSize:12, fontWeight:800, color:T.accent, marginBottom:4 }}>
-                        {fam} · {tot.lots} lots · avail {(tot.avail/1000).toFixed(2)} T · reserved {(tot.reserved/1000).toFixed(2)} T · issued {(tot.issued/1000).toFixed(2)} T
+                        {fam} · {tot.lots} lots · free {(tot.avail/1000).toFixed(2)} T · reserved {(tot.reserved/1000).toFixed(2)} T · QC hold {(tot.qc/1000).toFixed(2)} T · issued {(tot.issued/1000).toFixed(2)} T
                       </div>
                       <table style={{ width:"100%", borderCollapse:"collapse", fontSize:11 }}>
                         <tbody>
@@ -15930,8 +15957,9 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
                             <tr key={mc}>
                               <td style={{ padding:"2px 8px", fontFamily:T.fontMono, width:"40%" }}>{mc}</td>
                               <td style={{ padding:"2px 8px", fontFamily:T.fontMono }}>{g.lots} lot{g.lots!==1?"s":""}</td>
-                              <td style={{ padding:"2px 8px", fontFamily:T.fontMono, color:T.green }}>avail {fmt.num(Math.round(g.avail))} kg</td>
+                              <td style={{ padding:"2px 8px", fontFamily:T.fontMono, color:T.green }}>free {fmt.num(Math.round(g.avail))} kg</td>
                               <td style={{ padding:"2px 8px", fontFamily:T.fontMono, color:T.amber }}>res {fmt.num(Math.round(g.reserved))} kg</td>
+                              <td style={{ padding:"2px 8px", fontFamily:T.fontMono, color:T.textMid }}>QC {fmt.num(Math.round(g.qc))} kg</td>
                               <td style={{ padding:"2px 8px", fontFamily:T.fontMono, color:T.textMid }}>issued {fmt.num(Math.round(g.issued))} kg</td>
                             </tr>
                           ))}
@@ -16975,11 +17003,12 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
       </div>
 
       <div style={{ display:"flex",gap:10,marginBottom:16,flexWrap:"wrap" }}>
-        <StatCard label="Available" value={fmt.wtT(totals.available)} sub={`${stock.filter(s=>s.status==="available").length} lots`} color={T.green} />
-        <StatCard label="Allocated" value={fmt.wtT(totals.allocated)} sub={`${stock.filter(s=>s.status==="allocated").length} lots`} color={T.accent} />
-        <StatCard label="Issued" value={fmt.wtT(totals.issued)} sub={`${stock.filter(s=>s.status==="issued").length} lots`} color="#A78BFA" />
-        <StatCard label="Consumed" value={fmt.wtT(totals.consumed)} sub={`${stock.filter(s=>s.status==="consumed").length} lots`} color={T.textMid} />
-        <StatCard label="QC Hold" value={stock.filter(s=>s.status==="qc_hold").length} sub="lots on hold" color={T.amber} />
+        <StatCard label="Free to use" value={fmt.wtT(totals.free)} sub={`${totals.nFree} lots`} color={T.green} />
+        <StatCard label="Reserved" value={fmt.wtT(totals.reserved)} sub={`${totals.nRes} lots`} color={T.amber} />
+        <StatCard label="QC Hold" value={fmt.wtT(totals.qc)} sub={`${totals.nQc} lots`} color={T.textMid} />
+        <StatCard label="Allocated" value={fmt.wtT(totals.allocated)} sub={`${stock.filter(s=>(s.wtAllocated||0)>0).length} lots`} color={T.accent} />
+        <StatCard label="Issued" value={fmt.wtT(totals.issued)} sub={`${stock.filter(s=>(s.wtIssued||0)>0).length} lots`} color="#A78BFA" />
+        <StatCard label="Consumed" value={fmt.wtT(totals.consumed)} sub={`${stock.filter(s=>(s.wtConsumed||0)>0).length} lots`} color={T.textMid} />
         <StatCard label="Off-cuts" value={stock.filter(s=>s.isOffcut).length} sub={fmt.wtT(stock.filter(s=>s.isOffcut).reduce((a,x)=>a+(x.wtAvailable||0),0))} color="#22D3EE" />
       </div>
 
@@ -16988,9 +17017,9 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
           <span style={{ position:"absolute",left:9,top:"50%",transform:"translateY(-50%)",color:T.textLow,fontSize:12 }}>🔍</span>
           <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Lot, batch, matCode, vendor..." style={{ ...css.input,paddingLeft:28,width:260 }} />
         </div>
-        {[["all","All"],["available","Available"],["reserved","Reserved"],["allocated","Allocated"],["issued","Issued"],["consumed","Consumed"],["qc_hold","QC Hold"],["rejected","Rejected"],["written_off","Written Off"],["offcuts","Off-cuts"]].map(([f,lbl])=>(
+        {[["all","All"],["available","Free"],["reserved","Reserved"],["allocated","Allocated"],["issued","Issued"],["consumed","Consumed"],["qc_hold","QC Hold"],["rejected","Rejected"],["written_off","Written Off"],["offcuts","Off-cuts"]].map(([f,lbl])=>(
           <button key={f} onClick={()=>setFilter(f)} style={{ ...css.btn.secondary,...(filter===f?{background:`${T.accent}22`,color:T.accent,borderColor:T.accent}:{}), ...(f==="rejected"&&filter===f?{background:`${T.red}22`,color:T.red,borderColor:T.red}:{}) }}>
-            {lbl} ({f==="all"?stock.length:f==="offcuts"?stock.filter(s=>s.isOffcut).length:f==="reserved"?stock.filter(s=>(s.reservations||[]).length>0).length:stock.filter(s=>s.status===f).length})
+            {lbl} ({stock.filter(s=>inTab(s,f)).length})
           </button>
         ))}
         <button onClick={()=>setFilter("issue_requests")} style={{...css.btn.ghost,fontSize:12,fontWeight:filter==="issue_requests"?700:400,color:filter==="issue_requests"?T.accent:T.textMid,borderBottom:filter==="issue_requests"?`2px solid ${T.accent}`:"2px solid transparent",borderRadius:0,padding:"8px 16px"}}>
@@ -17001,10 +17030,10 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
       {/* Reserved-for-order filter — answers "what have I actually got sitting for
           this job", which the tonnage tiles never do. */}
       {filter!=="issue_requests" && (() => {
-        const resOrderIds = [...new Set(stock.flatMap(s=>(s.reservations||[]).map(r=>r&&r.orderId).filter(Boolean)))];
+        const resOrderIds = [...new Set(stock.flatMap(s=>lotReservations(s).map(r=>r.orderId)))];
         if (resOrderIds.length===0) return null;
         const sel = new Set(orderFilter);
-        const shown = filtered.filter(s=>(s.reservations||[]).length>0);
+        const shown = filtered.filter(s=>lotReservations(s).length>0);
         const selKg = shown.reduce((a,s)=>a+lotReservations(s).filter(r=>sel.size===0||sel.has(r.orderId)).reduce((b,r)=>b+r.kg,0),0);
         const selSheets = shown.reduce((a,s)=>a+lotReservations(s).filter(r=>sel.size===0||sel.has(r.orderId)).reduce((b,r)=>b+r.sheets,0),0);
         return (
@@ -17103,7 +17132,7 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
                   <div key={og.orderId} style={{ background:T.bgInput, borderRadius:6, padding:"10px 12px" }}>
                     <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:8 }}>
                       <div>
-                        <span style={{ fontFamily:T.fontMono, fontWeight:700, color:T.accentHi, fontSize:13 }}>{og.orderId}</span>
+                        <span style={{ fontFamily:T.fontMono, fontWeight:700, color:T.accentHi, fontSize:13 }}>{orderLabel(orders,og.orderId)}</span>
                         <span style={{ fontSize:11, color:T.textMid, marginLeft:10 }}>{og.entries.length} lot{og.entries.length!==1?"s":""}  · {fmt.num(totalKg)} kg total reserved</span>
                       </div>
                     </div>
@@ -17125,7 +17154,7 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
                             <td style={{ padding:"4px 8px" }}><Badge color="amber">{e.lotStatus?.replace("_"," ")}</Badge></td>
                             <td style={{ padding:"4px 8px" }}>
                               {(user.role==="super_admin"||user.role==="planning_admin")&&lot&&ri>=0&&(
-                                <button onClick={()=>releaseReservation(lot,ri)} style={{ ...css.btn.sm, fontSize:9, color:T.red, padding:"1px 6px" }}>Release</button>
+                                <button onClick={()=>releaseReservation(lot,ri)} style={{ ...css.btn.sm, fontSize:10, background:T.redBg, color:T.red, border:`1px solid ${T.red}`, padding:"1px 8px" }}>Release</button>
                               )}
                             </td>
                           </tr>
@@ -17140,81 +17169,121 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
         );
       })()}
 
-      {/* ── Grouped by matCode display ── */}
+      {/* ── Stock list: by material (sections = orders) or by order (sections = materials) ── */}
       {filter !== "issue_requests" && (() => {
-        // Group filtered lots by matCode
+        const byOrderView = stockView==="order";
+        // One entry per lot PER HOLDER: a lot shared by two orders with some free is three
+        // entries, each carrying only its own kg, so any grouping of them adds up.
+        const entries = filtered.flatMap(lot => {
+          const w = lotSplit(lot);
+          if (!(w.avail>0)) return [{ lot, kg:0, gone:true, orderId:"", hold:false }];
+          const out = w.held.map(h=>({ lot, kg:h.kg, orderId:h.orderId, hold:w.hold }));
+          if (w.unheld>0) out.push({ lot, kg:w.unheld, orderId:"", hold:w.hold });
+          return out;
+        }).filter(e => (orderFilter.length===0 || orderFilter.includes(e.orderId))
+          && (filter!=="reserved" || e.orderId) && (filter!=="available" || (!e.orderId && !e.hold)));
+        const holderOf = (e) => e.gone ? { k:"4", label:"No balance left (issued, consumed, rejected)" }
+          : e.orderId ? { k:`1${orderLabel(orders,e.orderId)}`, label:byOrderView?orderLabel(orders,e.orderId):`Reserved for ${orderLabel(orders,e.orderId)}` }
+          : e.hold ? { k:"3", label:"QC hold — not reserved" }
+          : (e.lot.isOffcut && !byOrderView) ? { k:"2b", label:"Free offcuts" } : { k:"2a", label:"Free" };
+        const materialOf = (e) => { const m = e.lot.matCode || `${e.lot.sectionType||e.lot.section||""}/${e.lot.size||""}`; return { k:m, label:m }; };
         const groups = {};
-        filtered.forEach(s => {
-          const key = s.matCode || `${s.sectionType||s.section||""}/${s.size||""}`;
-          if (!groups[key]) groups[key] = { matCode:key, sectionType:s.sectionType||s.section||"", grade:s.grade||"", lots:[] };
-          groups[key].lots.push(s);
+        entries.forEach(e => {
+          const g = byOrderView ? holderOf(e) : materialOf(e), sec = byOrderView ? materialOf(e) : holderOf(e);
+          if (!groups[g.k]) groups[g.k] = { ...g, sections:{}, entries:[] };
+          groups[g.k].entries.push(e);
+          if (!groups[g.k].sections[sec.k]) groups[g.k].sections[sec.k] = { ...sec, entries:[] };
+          groups[g.k].sections[sec.k].entries.push(e);
         });
-        // Sort lots within each group: regular lots first, offcuts at bottom
-        Object.values(groups).forEach(g => {
-          g.lots.sort((a,b) => {
-            if (!!a.isOffcut !== !!b.isOffcut) return a.isOffcut ? 1 : -1;
-            return (a.lotNo||"").localeCompare(b.lotNo||"");
-          });
-        });
-        const groupArr = Object.values(groups).sort((a,b)=>a.matCode.localeCompare(b.matCode));
+        const byKey = (a,b) => a.k.localeCompare(b.k, undefined, {numeric:true});
+        const groupArr = Object.values(groups).sort(byKey);
+        const sum = (list, f) => list.reduce((a,e)=>a+f(e),0);
+        const lotsOf = (list) => [...new Set(list.map(e=>e.lot))];
+        const wts = (list) => ({
+          free: sum(list, e=>!e.orderId&&!e.hold?e.kg:0), reserved: sum(list, e=>e.orderId&&!e.hold?e.kg:0), qc: sum(list, e=>e.hold?e.kg:0) });
+        const unitOf = (lot) => isPlateMatCode(lot.matCode)||isPlateSection(lot.sectionType||lot.section) ? "sheets" : "pcs";
+        // Pieces behind one entry: the lot's own count when it holds the whole lot, else
+        // worked out from weight (up for a reservation, down for what is free).
+        const pcsOf = (e) => {
+          const n = +e.lot.sheetCount||0, rec = +e.lot.wtReceived||0;
+          if (!n) return "";
+          if (rec>0 && e.kg >= rec-0.5) return `${n}`;
+          const each = +e.lot.sheetWt || (rec>0?rec/n:0);
+          if (!(each>0) || !(e.kg>0)) return `${n}`;
+          const q = e.orderId ? Math.ceil(e.kg/each-1e-6) : Math.floor(e.kg/each+1e-6);
+          return `≈${Math.min(n,q)} of ${n}`;
+        };
+        const toggle = (
+          <div style={{ display:"flex", gap:6, marginBottom:10 }}>
+            {[["material","By material"],["order","By order"]].map(([v,lbl])=>(
+              <button key={v} onClick={()=>{ setStockView(v); setOpenGroup(""); setExpandedId(null); }}
+                style={{ ...css.btn.secondary, fontSize:12, border:`1px solid ${stockView===v?T.accent:T.border}`, background:stockView===v?T.accent:T.bgCard, color:stockView===v?"#fff":T.text }}>{lbl}</button>
+            ))}
+          </div>
+        );
 
         if (groupArr.length === 0) return (
-          <div style={{ textAlign:"center", padding:48, color:T.textLow }}>
+          <>{toggle}<div style={{ textAlign:"center", padding:48, color:T.textLow }}>
             <div style={{ fontSize:32, marginBottom:10 }}>📦</div>
             <div style={{ fontSize:14, color:T.textMid }}>No stock matches the current filter</div>
-          </div>
+          </div></>
         );
 
         return (
           <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+            {toggle}
             {groupArr.map(group => {
-              const isGroupExp = expandedId === `grp::${group.matCode}`;
-              // Group totals
-              const activeLots = group.lots.filter(s=>!['rejected','returned','written_off'].includes(s.status));
-              const totalRcvd   = group.lots.reduce((s,x)=>s+(x.wtReceived||0),0);
-              const totalAvail  = activeLots.reduce((s,x)=>s+(x.wtAvailable||0),0);
-              const totalAlloc  = activeLots.reduce((s,x)=>s+(x.wtAllocated||0),0);
-              const totalIssued = activeLots.reduce((s,x)=>s+(x.wtIssued||0),0);
-              const qcHoldCount = group.lots.filter(s=>s.status==="qc_hold").length;
-              const offcutCount = group.lots.filter(s=>s.isOffcut).length;
-              const totalSheets = group.lots.reduce((s,x)=>s+(x.sheetCount||0),0);
+              const isGroupExp = openGroup === group.k;
+              const lots = lotsOf(group.entries), w = wts(group.entries), first = lots[0];
+              const live = lots.filter(x=>!STOCK_GONE.has(x.status));
+              const totalAlloc  = byOrderView ? 0 : live.reduce((a,x)=>a+(x.wtAllocated||0),0);
+              const totalIssued = byOrderView ? 0 : live.reduce((a,x)=>a+(x.wtIssued||0),0);
+              const totalRcvd   = byOrderView ? 0 : lots.reduce((a,x)=>a+(x.wtReceived||0),0);
+              const totalPcs    = byOrderView ? 0 : live.reduce((a,x)=>a+(+x.sheetCount||0),0);
+              const offcutCount = lots.filter(x=>x.isOffcut).length;
+              const sections = Object.values(group.sections).sort(byKey);
+              const cell = (lbl, kg, color, always) => (always||kg>0) && (
+                <div style={{ textAlign:"right", minWidth:74 }}>
+                  <div style={{ fontSize:10, color:T.textLow, textTransform:"uppercase", letterSpacing:"0.05em" }}>{lbl}</div>
+                  <div style={{ fontSize:13, fontWeight:always?800:600, color:kg>0?color:T.textLow, fontFamily:T.fontMono }}>{kg>0?fmt.wtT(kg):"—"}</div>
+                </div>
+              );
 
               return (
-                <div key={group.matCode} style={{ ...css.card, padding:0, overflow:"hidden" }}>
-                  {/* MatCode header row */}
-                  <div onClick={()=>setExpandedId(isGroupExp?null:`grp::${group.matCode}`)}
+                <div key={group.k} style={{ ...css.card, padding:0, overflow:"hidden" }}>
+                  <div onClick={()=>{ setOpenGroup(isGroupExp?"":group.k); setExpandedId(null); }}
                     style={{ display:"flex", alignItems:"center", gap:12, padding:"12px 16px",
                       background:isGroupExp?T.bgHover:"transparent", cursor:"pointer",
                       borderBottom: isGroupExp?`1px solid ${T.border}`:"none" }}>
                     <span style={{ color:T.textLow, fontSize:11, width:16 }}>{isGroupExp?"▼":"▶"}</span>
                     <div style={{ flex:1, minWidth:0 }}>
                       <div style={{ display:"flex", alignItems:"center", gap:10, flexWrap:"wrap" }}>
-                        <span style={{ fontFamily:T.fontMono, fontWeight:700, color:T.accent, fontSize:13 }}>{group.matCode}</span>
-                        <Badge color="gray">{group.sectionType}</Badge>
-                        {group.grade&&<Badge color="gray">{group.grade}</Badge>}
-                        {qcHoldCount>0&&<Badge color="amber">{qcHoldCount} QC Hold</Badge>}
+                        <span style={{ fontFamily:T.fontMono, fontWeight:700, color:T.accent, fontSize:13 }}>{group.label}</span>
+                        {!byOrderView&&<Badge color="gray">{first.sectionType||first.section||""}</Badge>}
+                        {!byOrderView&&first.grade&&<Badge color="gray">{first.grade}</Badge>}
                         {offcutCount>0&&<Badge color="teal">{offcutCount} offcut{offcutCount!==1?"s":""}</Badge>}
-                        <span style={{ fontSize:11, color:T.textLow }}>{group.lots.length} lot{group.lots.length!==1?"s":""}{totalSheets>0?` · ${totalSheets} sheets`:""}</span>
+                        <span style={{ fontSize:11, color:T.textLow }}>
+                          {byOrderView?`${sections.length} material${sections.length!==1?"s":""} · `:""}{lots.length} lot{lots.length!==1?"s":""}{totalPcs>0?` · ${totalPcs} ${unitOf(first)}`:""}
+                        </span>
                       </div>
+                      {/* Who holds it — readable without opening the row */}
+                      {!byOrderView && sections.some(x=>x.k[0]==="1") && (
+                        <div style={{ display:"flex", gap:6, marginTop:5, flexWrap:"wrap" }}>
+                          {sections.filter(x=>x.k[0]==="1").map(x=>(
+                            <span key={x.k} style={{ fontSize:11, background:T.amberBg, color:T.amber, border:`1px solid ${T.amber}55`, borderRadius:4, padding:"1px 7px" }}>
+                              {orderLabel(orders,x.entries[0].orderId)} · {fmt.wtT(sum(x.entries,e=>e.kg))}{x.entries.every(e=>e.hold)?" · QC hold":""}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    {/* Weight summary pills */}
                     <div style={{ display:"flex", gap:8, flexShrink:0, flexWrap:"wrap" }}>
-                      <div style={{ textAlign:"right" }}>
-                        <div style={{ fontSize:10, color:T.textLow, textTransform:"uppercase", letterSpacing:"0.05em" }}>Available</div>
-                        <div style={{ fontSize:14, fontWeight:800, color:T.green, fontFamily:T.fontMono }}>{fmt.wtT(totalAvail)}</div>
-                      </div>
-                      {totalAlloc>0&&<div style={{ textAlign:"right" }}>
-                        <div style={{ fontSize:10, color:T.textLow, textTransform:"uppercase", letterSpacing:"0.05em" }}>Allocated</div>
-                        <div style={{ fontSize:13, fontWeight:700, color:T.accent, fontFamily:T.fontMono }}>{fmt.wtT(totalAlloc)}</div>
-                      </div>}
-                      {totalIssued>0&&<div style={{ textAlign:"right" }}>
-                        <div style={{ fontSize:10, color:T.textLow, textTransform:"uppercase", letterSpacing:"0.05em" }}>Issued</div>
-                        <div style={{ fontSize:13, fontWeight:700, color:"#7C3AED", fontFamily:T.fontMono }}>{fmt.wtT(totalIssued)}</div>
-                      </div>}
-                      <div style={{ textAlign:"right" }}>
-                        <div style={{ fontSize:10, color:T.textLow, textTransform:"uppercase", letterSpacing:"0.05em" }}>Received</div>
-                        <div style={{ fontSize:12, color:T.textMid, fontFamily:T.fontMono }}>{fmt.wtT(totalRcvd)}</div>
-                      </div>
+                      {cell("Free", w.free, T.green, true)}
+                      {cell("Reserved", w.reserved, T.amber, true)}
+                      {cell("QC hold", w.qc, T.textMid, true)}
+                      {cell("Allocated", totalAlloc, T.accent)}
+                      {cell("Issued", totalIssued, "#7C3AED")}
+                      {cell("Received", totalRcvd, T.textMid)}
                     </div>
                   </div>
 
@@ -17225,26 +17294,29 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
                         <thead>
                           <tr style={{ background:T.bgInput }}>
                             <th style={{ width:24 }}></th>
-                            {["Lot No","Dimensions","Sheets","Wt/Sheet","Vendor","Make","Bay","Avail (T)","Alloc (T)","Issued (T)","Heat No","MTC","RM QC","Status","Actions"].map(h=>(
+                            {["Lot No","Dimensions","Pcs / sheets","Wt each","Vendor","Make","Bay","Balance (T)","Alloc (T)","Issued (T)","Heat No","MTC","RM QC","Status","Actions"].map(h=>(
                               <th key={h} style={{ padding:"6px 10px", textAlign:"left", fontSize:10, fontWeight:700, color:T.textMid, textTransform:"uppercase", letterSpacing:"0.04em", borderBottom:`1px solid ${T.border}`, whiteSpace:"nowrap" }}>{h}</th>
                             ))}
                           </tr>
                         </thead>
                         <tbody>
-                          {group.lots.map((s,li) => {
-                            const isLotExp = expandedId === s.id;
-                            const isFirstOffcut = s.isOffcut && (li===0 || !group.lots[li-1].isOffcut);
+                          {sections.flatMap(sec => [{ head:sec }, ...[...sec.entries]
+                            .sort((a,b)=>(a.lot.isOffcut?1:0)-(b.lot.isOffcut?1:0) || (a.lot.lotNo||"").localeCompare(b.lot.lotNo||""))
+                            .map(e=>({ e, sec }))]).map((row,li) => {
+                            if (row.head) return (
+                              <tr key={`h-${row.head.k}`}>
+                                <td colSpan={16} style={{ padding:"7px 12px", background:row.head.k[0]==="1"&&!byOrderView?T.amberBg:T.bgInput, borderTop:`1px solid ${T.border}`, borderBottom:`1px solid ${T.border}`, fontSize:12 }}>
+                                  <strong style={{ color:T.text }}>{row.head.label}</strong>
+                                  {sum(row.head.entries,e=>e.kg)>0&&<span style={{ color:T.textMid, marginLeft:10, fontFamily:T.fontMono }}>{fmt.wtT(sum(row.head.entries,e=>e.kg))}</span>}
+                                </td>
+                              </tr>
+                            );
+                            const s = row.e.lot, rowKey = `${row.sec.k}|${s.id}|${row.e.hold}`;
+                            const isLotExp = expandedId === rowKey;
                             return (
-                              <React.Fragment key={s.id}>
-                                {isFirstOffcut && (
-                                  <tr>
-                                    <td colSpan={15} style={{padding:"4px 10px",background:T.amber+"11",borderTop:`1px dashed ${T.amber}44`,borderBottom:`1px dashed ${T.amber}44`}}>
-                                      <span style={{fontSize:10,color:T.amber,fontWeight:700,letterSpacing:"0.06em"}}>✂ OFFCUTS / REMNANTS</span>
-                                    </td>
-                                  </tr>
-                                )}
+                              <React.Fragment key={rowKey}>
                                 <tr style={{ background:isLotExp?`${T.accent}08`:li%2===0?"transparent":T.bgInput, borderBottom:`1px solid ${T.border}`, cursor:"pointer" }}
-                                  onClick={()=>setExpandedId(isLotExp?`grp::${group.matCode}`:s.id)}>
+                                  onClick={()=>setExpandedId(isLotExp?null:rowKey)}>
                                   <td style={{ padding:"6px 8px", textAlign:"center" }}>
                                     <span style={{ color:T.textLow, fontSize:9 }}>{isLotExp?"▼":"▶"}</span>
                                   </td>
@@ -17255,7 +17327,7 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
                                     {s.sheetDim||s.size||"—"}
                                   </td>
                                   <td style={{ padding:"6px 10px", fontSize:12, color:T.textMid, textAlign:"right" }}>
-                                    {s.sheetCount||s.qtyReceived||"—"}
+                                    {pcsOf(row.e)||s.qtyReceived||"—"}
                                   </td>
                                   <td style={{ padding:"6px 10px", fontFamily:T.fontMono, fontSize:11, color:T.textMid, textAlign:"right" }}>
                                     {s.sheetWt>0?`${fmt.num(s.sheetWt)} kg`:"—"}
@@ -17272,7 +17344,7 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
                                   </td>
                                   <td style={{ padding:"6px 10px" }}>{s.bayId?<Badge color="teal">{s.bayId}</Badge>:"—"}</td>
                                   <td style={{ padding:"6px 10px", fontFamily:T.fontMono, fontSize:12, fontWeight:700, color:T.green, textAlign:"right" }}>
-                                    {fmt.wtT(s.wtAvailable)}
+                                    {row.e.kg>0?fmt.wtT(row.e.kg):"—"}
                                   </td>
                                   <td style={{ padding:"6px 10px", fontFamily:T.fontMono, fontSize:12, color:T.accent, textAlign:"right" }}>
                                     {(s.wtAllocated||0)>0?fmt.wtT(s.wtAllocated):"—"}
@@ -17292,21 +17364,18 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
                                   <td style={{ padding:"6px 10px", position:"relative" }} onClick={e=>e.stopPropagation()}>
                                     {(() => {
                                       const res = lotReservations(s);
-                                      if (res.length===0) return <Badge color={stCol[s.status]||"gray"}>{s.status?.replace(/_/g," ")}</Badge>;
+                                      const statusBadge = <Badge color={stCol[s.status]||"gray"}>{s.status?.replace(/_/g," ")}</Badge>;
+                                      if (res.length<2) return statusBadge;
                                       const open = resPop===s.id;
                                       return (
                                         <>
+                                          {statusBadge}{" "}
                                           <button onClick={()=>setResPop(open?"":s.id)}
                                             title={res.map(r=>`${r.orderNo} · ${r.sheets} sheet(s) · ${Math.round(r.kg)} kg`).join("\n")}
                                             style={{ background:T.amberBg, color:T.amber, border:`1px solid ${T.amber}`, borderRadius:4,
                                               padding:"2px 7px", fontSize:11, fontWeight:700, cursor:"pointer", letterSpacing:"0.03em" }}>
                                             R{res.length>1?`×${res.length}`:""}
                                           </button>
-                                          {res.length===1&&(
-                                            <div style={{ fontSize:10, color:T.textMid, marginTop:2 }}>
-                                              {res[0].orderNo}{res[0].sheets>0?` · ${res[0].sheets} sh`:""}
-                                            </div>
-                                          )}
                                           {open&&(
                                             <div style={{ position:"absolute", zIndex:20, top:"100%", left:0, minWidth:210,
                                               background:T.bgCard, border:`1px solid ${T.borderHi}`, borderRadius:6, padding:8,
@@ -17388,7 +17457,7 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
                                 {/* Lot detail expansion */}
                                 {isLotExp&&(
                                   <tr>
-                                    <td colSpan={15} style={{ background:`${T.accent}06`, padding:"12px 20px", borderBottom:`1px solid ${T.border}` }}>
+                                    <td colSpan={16} style={{ background:`${T.accent}06`, padding:"12px 20px", borderBottom:`1px solid ${T.border}` }}>
                                       <div style={{ display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:12, marginBottom:12 }}>
                                         {[
                                           ["Lot No", s.lotNo],
@@ -17437,9 +17506,9 @@ const StockModule = ({ user, company={}, stock, setStock, orders, contractors, m
                                           <div style={{ fontSize:11, fontWeight:700, color:T.amber, marginBottom:6 }}>RESERVATIONS</div>
                                           {(s.reservations||[]).map((r,ri)=>(
                                             <div key={ri} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"3px 0", borderBottom:`1px solid ${T.border}` }}>
-                                              <span style={{ fontSize:11, color:T.text }}>{r.orderRef} — {fmt.num(r.kg)} kg — by {r.reservedBy} on {r.reservedAt}</span>
+                                              <span style={{ fontSize:11, color:T.text }}>{orderLabel(orders,r.orderId)} — {fmt.num(lotResKg(r))} kg — by {r.reservedBy||r.by||"—"} on {r.reservedAt||r.at||"—"}</span>
                                               {(user.role==="super_admin"||user.role==="planning_admin")&&(
-                                                <button onClick={()=>releaseReservation(s,ri)} style={{ ...css.btn.sm, fontSize:9, color:T.red, padding:"1px 6px" }}>Release</button>
+                                                <button onClick={()=>releaseReservation(s,ri)} style={{ ...css.btn.sm, fontSize:10, background:T.redBg, color:T.red, border:`1px solid ${T.red}`, padding:"1px 8px" }}>Release</button>
                                               )}
                                             </div>
                                           ))}
